@@ -1,73 +1,79 @@
 #include <windows.h>
 #include <stdint.h>
+#include <Xinput.h>
 
 #define local_persist static
 #define global_variable static
 #define internal static
 
-global_variable bool Running;
+struct win32_offscreen_buffer {
+	BITMAPINFO Info;
+	void* Memory;
+	int Width;
+	int Height;
+	int BytesPerPixel;
+};
 
-global_variable BITMAPINFO BitmapInfo;
-global_variable void* BitmapMemory;
-global_variable int BitmapWidth;
-global_variable int BitmapHeight;
-global_variable int BytesPerPixel = 4;
+global_variable bool GlobalRunning;
+
+win32_offscreen_buffer GlobalBackBuffer = {};
 
 internal void
-RenderGradient(int XOffset, int YOffset) {
-	uint32_t *Row = (uint32_t *) BitmapMemory;
-	for (int Y = 0; Y < BitmapHeight; Y++) {
+RenderGradient(win32_offscreen_buffer* Buffer, int XOffset, int YOffset) {
+	uint32_t *Row = (uint32_t *) Buffer->Memory;
+	for (int Y = 0; Y < Buffer->Height; Y++) {
 		uint32_t *Pixel = Row;
 
-		for (int X = 0; X < BitmapWidth; X++) {
+		for (int X = 0; X < Buffer->Width; X++) {
 			*Pixel++ = (((uint8_t)(XOffset + X)) << 8) | ((uint8_t)(YOffset + Y));
 		}
 
-		Row += BitmapWidth;
+		Row += Buffer->Width;
 	}
 }
 
 internal void 
-Win32ResizeDIBSection(int Width, int Height) {
+Win32ResizeDIBSection(win32_offscreen_buffer *Buffer, int Width, int Height) {
 	OutputDebugStringA("Win32ResizeDIBSection called\n");
 
-	if (BitmapMemory) {
-		VirtualFree(BitmapMemory, 0, MEM_RELEASE);
+	if (Buffer->Memory) {
+		VirtualFree(Buffer->Memory, 0, MEM_RELEASE);
 	}
 
-	BitmapHeight = Height;
-	BitmapWidth = Width;
+	Buffer->Height = Height;
+	Buffer->Width = Width;
 
-	BitmapInfo.bmiHeader.biSize = sizeof(BitmapInfo.bmiHeader);
-	BitmapInfo.bmiHeader.biWidth = BitmapWidth;
-	BitmapInfo.bmiHeader.biHeight = -BitmapHeight;
-	BitmapInfo.bmiHeader.biPlanes = 1;
-	BitmapInfo.bmiHeader.biBitCount = 32;
-	BitmapInfo.bmiHeader.biCompression = BI_RGB;
+	Buffer->Info.bmiHeader.biSize = sizeof(Buffer->Info.bmiHeader);
+	Buffer->Info.bmiHeader.biWidth = Buffer->Width;
+	Buffer->Info.bmiHeader.biHeight = -Buffer->Height;
+	Buffer->Info.bmiHeader.biPlanes = 1;
+	Buffer->Info.bmiHeader.biBitCount = 32;
+	Buffer->Info.bmiHeader.biCompression = BI_RGB;
 
-	int BitmapSize = BytesPerPixel * BitmapHeight * BitmapWidth;
-	BitmapMemory = VirtualAlloc(0, BitmapSize, MEM_COMMIT, PAGE_READWRITE);
+	int BitmapSize = Buffer->BytesPerPixel * Buffer->Height * Buffer->Width;
+	Buffer->Memory = VirtualAlloc(0, BitmapSize, MEM_COMMIT, PAGE_READWRITE);
 }
 
 internal void 
-Win32UpdateWindow(HDC DeviceContext, RECT* WindowRect, int X, int Y, int Width, int Height) {
+Win32UpdateWindow(HDC DeviceContext, RECT WindowRect, win32_offscreen_buffer Buffer, int X, int Y, int Width, int Height) {
 	OutputDebugStringA("Win32UpdateWindow called\n");
 	// StretchDIBits --> Paint to the full width and height of the window first, then worry about partial updates
-	int WindowWidth = WindowRect->right - WindowRect->left;
-	int WindowHeight = WindowRect->bottom - WindowRect->top;
+	int WindowWidth = WindowRect.right - WindowRect.left;
+	int WindowHeight = WindowRect.bottom - WindowRect.top;
 
 	StretchDIBits(
 		DeviceContext,
 		0, 0, WindowWidth, WindowHeight,
-		0, 0, BitmapWidth, BitmapHeight,
-		BitmapMemory,
-		&BitmapInfo,
+		0, 0, Buffer.Width, Buffer.Height,
+		Buffer.Memory,
+		&Buffer.Info,
 		DIB_RGB_COLORS,
 		SRCCOPY
 	);
 }
 
-LRESULT Win32WindowProc(
+internal LRESULT 
+Win32WindowProc(
 	HWND Window,
 	UINT Message,
 	WPARAM wParam,
@@ -82,18 +88,6 @@ LRESULT Win32WindowProc(
 		} break;
 
 		case WM_SIZE: {
-			PAINTSTRUCT PaintStruct;
-			HDC DeviceContext = BeginPaint(Window, &PaintStruct);
-			RECT ClientRect;
-			GetClientRect(Window, &ClientRect);
-
-			int WindoWidth = ClientRect.right - ClientRect.left;
-			int WindowHeight = ClientRect.bottom - ClientRect.top;
-			Win32ResizeDIBSection(WindoWidth, WindowHeight);
-			
-			Win32UpdateWindow(DeviceContext, &ClientRect, 0, 0, 0, 0);
-			EndPaint(Window, &PaintStruct);
-
 			OutputDebugStringA("WM_SIZE\n");
 		} break;
 
@@ -107,22 +101,22 @@ LRESULT Win32WindowProc(
 
 			int WindoWidth = ClientRect.right - ClientRect.left;
 			int WindowHeight = ClientRect.bottom - ClientRect.top;
-			Win32ResizeDIBSection(WindoWidth, WindowHeight);
+			// Win32ResizeDIBSection(&GlobalBackBuffer, WindoWidth, WindowHeight);
 			
-			Win32UpdateWindow(DeviceContext, &ClientRect, 0, 0, 0, 0);
+			Win32UpdateWindow(DeviceContext, ClientRect, GlobalBackBuffer, 0, 0, 0, 0);
 			EndPaint(Window, &PaintStruct);
 		} break;
 
 		case WM_CLOSE: {
 			OutputDebugStringA("WM_CLOSE\n");
 
-			Running = false;
+			GlobalRunning = false;
 		} break;
 
 		case WM_DESTROY: {
 			OutputDebugStringA("WM_DESTROY\n");
 
-			Running = false;
+			GlobalRunning = false;
 		} break;
 
 		default: {
@@ -140,8 +134,12 @@ int WinMain(
   int       showCommand
 ) {
 	WNDCLASSEX WindowClass = {};
+
+	GlobalBackBuffer.BytesPerPixel = 4;
+	Win32ResizeDIBSection(&GlobalBackBuffer, 1280, 720);
+
 	WindowClass.cbSize = sizeof(WindowClass);
-	WindowClass.style = CS_CLASSDC;
+	WindowClass.style = CS_HREDRAW|CS_VREDRAW;
 	WindowClass.lpfnWndProc = Win32WindowProc;
 	WindowClass.cbClsExtra = 0;
 	WindowClass.hInstance = Instance;
@@ -161,25 +159,25 @@ int WinMain(
 		);
 
 		if (WindowHandle) {
-			Running = true;
+			GlobalRunning = true;
 
 			int XOffset = 0;
 			int YOffset = 0;
 
-			while (Running) { 
+			while (GlobalRunning) { 
 				MSG Message;
 				while (PeekMessage(&Message, 0, 0, 0, PM_REMOVE)) {
 					TranslateMessage(&Message);
 					DispatchMessage(&Message);
 				}
 				
-				RenderGradient(XOffset, YOffset);
+				RenderGradient(&GlobalBackBuffer, XOffset, YOffset);
 
 				PAINTSTRUCT PaintStruct;
 				HDC DeviceContext = GetDC(WindowHandle);
 				RECT ClientRect;
 				GetClientRect(WindowHandle, &ClientRect);
-				Win32UpdateWindow(DeviceContext, &ClientRect, 0, 0, 0, 0);
+				Win32UpdateWindow(DeviceContext, ClientRect, GlobalBackBuffer, 0, 0, 0, 0);
 				ReleaseDC(WindowHandle, DeviceContext);
 				
 				XOffset++;
